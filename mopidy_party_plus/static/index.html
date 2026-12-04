@@ -169,7 +169,7 @@
         <form id="playlist-form" class="playlist" ng-show="showPlaylist" ng-submit="addPlaylist()">
           <input type="text" class="field" ng-model="playlistUrl" placeholder="Paste a YouTube link (song or playlist)"
                  aria-label="YouTube song or playlist link" ng-disabled="!ready || linkBusy">
-          <button type="submit" class="btn btn-quiet" ng-disabled="!ready || !playlistUrl || linkBusy">{{ linkBusy ? 'Adding...' : 'Add' }}</button>
+          <button type="submit" class="btn btn-quiet" ng-disabled="!ready || !playlistUrl || linkBusy">{{! linkBusy ? 'Adding...' : 'Add' }}</button>
         </form>
       </section>
 
