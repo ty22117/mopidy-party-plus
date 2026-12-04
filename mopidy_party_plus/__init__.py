@@ -17,7 +17,7 @@ import tornado.ioloop
 
 from mopidy import config, core, ext
 
-__version__ = "1.14.0-NETJAMMER"
+__version__ = "1.14.1-NETJAMMER"
 
 # NETJammer's own logger; INFO+ from here (and WARNING+ from anything, incl.
 # Mopidy/yt-dlp) is captured into a diagnostics ring buffer, merged with client
@@ -89,6 +89,36 @@ _radio_artist_ban = {}  # normalised artist -> display name: thumbed-down artist
 _radio_meta_lock = threading.Lock()
 
 
+# End of queue. With consume off, played songs stay in the tracklist (the back
+# button and Radio seeding use them). When the last song finishes, Mopidy clears
+# its "current track", so tracklist.index() becomes None and "everything after
+# the current song" is suddenly the whole played list. We remember the tlid of
+# the song the queue ended on so the queue still starts after it.
+_end_tlid = None
+
+
+def _effective_index(core):
+    """Tracklist index that "Up next" starts after: the current track, or (when
+    the queue has run out) the track it ended on. None if neither is known."""
+    idx = core.tracklist.index().get()
+    if idx is not None:
+        return idx
+    end = _end_tlid
+    if end is None:
+        return None
+    tls = core.tracklist.get_tl_tracks().get() or []
+    return next((i for i, t in enumerate(tls) if t.tlid == end), None)
+
+
+def _insert_after(core, data):
+    """Tracklist index a new request goes right after: the later of the last
+    requested song and the current (or end-of-queue) song; -1 for an empty list."""
+    cur = _effective_index(core)
+    last = data.get("last")
+    req = core.tracklist.index(last).get() if last else None
+    return max(-1 if cur is None else cur, -1 if req is None else req)
+
+
 class NetjammerFrontend(pykka.ThreadingActor, core.CoreListener):
     """A Mopidy frontend that records every track that finishes/skips into the
     shared history, so the web UI's back button has a real, shared source."""
@@ -97,8 +127,6 @@ class NetjammerFrontend(pykka.ThreadingActor, core.CoreListener):
         super().__init__()
         self.config = config
         self.core = core
-        self._at_end = False  # True when the track that just ended was the last in the queue
-        self._ended_at = 0.0  # when that last track ended (to catch only the immediate auto-loop)
 
     def _set_playback_modes(self, where):
         # We want a plain, linear queue: consume off (keep played tracks for the
@@ -146,34 +174,25 @@ class NetjammerFrontend(pykka.ThreadingActor, core.CoreListener):
             logger.info("playback started: %s [%s]", track.name or "?", track.uri)
         # Keep repeat/single off (in case something re-enabled them).
         self._set_playback_modes("track start")
-        # End-of-queue guard: once the LAST track has ended (the queue reached its
-        # end with repeat off), Mopidy won't advance on its own. So if playback
-        # then jumps back to the FIRST track, something looped the queue -- an
-        # external autoplayer, or (commonly) a device still running an OLD cached
-        # client whose removed playback watchdog replays track #0. Stop it. We stay
-        # "armed" for a window so repeated loop attempts (e.g. a stale client's
-        # watchdog retrying every few seconds) are also caught, and disarm as soon
-        # as a real track plays (index > 0, e.g. a freshly-added song) or the
-        # window lapses. Skipped while radio is on (there we want continuation).
+        # End-of-queue guard: after the queue has run out, nothing at or before
+        # the song it ended on may start by itself (an old cached client's
+        # watchdog, a bare play() that restarts from the tracklist head, ...).
+        # Newly added songs sit after that point, so they play normally.
+        global _end_tlid
         try:
-            armed = self._at_end
-            self._at_end = False  # disarm by default; re-arm only if we suppress a loop
-            if armed and (not _radio["on"]):
+            if _end_tlid is not None:
                 tls = self.core.tracklist.get_tl_tracks().get() or []
-                started_idx = next(
-                    (i for i, t in enumerate(tls) if t.tlid == tl_track.tlid), None
-                )
-                if (
-                    started_idx == 0
-                    and len(tls) > 1
-                    and (time.time() - self._ended_at) < 45.0
-                ):
+                pos = {t.tlid: i for i, t in enumerate(tls)}
+                end_pos = pos.get(_end_tlid)
+                start_pos = pos.get(tl_track.tlid)
+                if end_pos is not None and start_pos is not None and start_pos <= end_pos:
                     logger.info(
-                        "end-of-queue loop suppressed (wrapped to first track); stopping"
+                        "end-of-queue: blocked replay of an already-played song (%s); stopping",
+                        track.uri if track else "?",
                     )
                     self.core.playback.stop()
-                    self._at_end = True  # stay armed to catch repeated loop attempts
                     return
+                _end_tlid = None  # a new song is playing; normal queue again
         except Exception as e:
             logger.warning("end-of-queue guard error: %r", e)
         # Radio: if on and the queue is running low, top it up with similar songs.
@@ -192,15 +211,17 @@ class NetjammerFrontend(pykka.ThreadingActor, core.CoreListener):
         )
         # Record whether this was the last track in the queue (used by the
         # end-of-queue guard in track_playback_started).
+        global _end_tlid
         try:
             tls = self.core.tracklist.get_tl_tracks().get() or []
             ended_idx = next(
                 (i for i, t in enumerate(tls) if t.tlid == tl_track.tlid), None
             )
-            self._at_end = ended_idx is not None and ended_idx >= len(tls) - 1
-            self._ended_at = time.time()
-        except Exception:
-            self._at_end = False
+            if ended_idx is not None and ended_idx >= len(tls) - 1:
+                _end_tlid = tl_track.tlid
+                logger.info("end-of-queue: queue ran out after %s", track.uri)
+        except Exception as e:
+            logger.warning("end-of-queue: could not record end: %r", e)
         with _history_lock:
             if _history_suppress_uri == track.uri:
                 # Ended only because "back" jumped away from it; it's re-queued
@@ -1336,15 +1357,11 @@ class AddRequestHandler(tornado.web.RequestHandler):
             return  # already queued a moment ago; treat as success
         recent[key] = now
 
-        pos = 0
-        if self.data["last"]:
-            queue = self.core.tracklist.index(self.data["last"]).get() or 0
-            current = self.core.tracklist.index().get() or 0
-            pos = max(queue, current)  # after lastly enqueued and after current track
-            if (self.maxQueueLength > 0) and (pos >= self.maxQueueLength - 1):
-                self.write("Queue at max length, try again later.")
-                self.set_status(409)
-                return
+        pos = _insert_after(self.core, self.data)  # after last request and current track
+        if (self.maxQueueLength > 0) and (pos >= self.maxQueueLength - 1):
+            self.write("Queue at max length, try again later.")
+            self.set_status(409)
+            return
 
         try:
             self.data["last"] = self.core.tracklist.add(
@@ -1383,7 +1400,7 @@ class AddRequestHandler(tornado.web.RequestHandler):
 
 _LINK_MAX_TRACKS = 100           # cap per pasted playlist
 _import_lock = threading.Lock()  # one import adds to the queue at a time
-_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_BARE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 def _classify_link(url):
@@ -1406,7 +1423,7 @@ def _classify_link(url):
     q = urllib.parse.parse_qs(p.query)
     parts = [s for s in p.path.split("/") if s]
 
-    if host == "youtu.be" and parts and _VIDEO_ID_RE.match(parts[0]):
+    if host == "youtu.be" and parts and _BARE_VIDEO_ID_RE.match(parts[0]):
         return "video", parts[0]
 
     if host in ("youtube.com", "music.youtube.com", "youtube-nocookie.com"):
@@ -1414,10 +1431,10 @@ def _classify_link(url):
         lst = (q.get("list") or [""])[0]
         # A watch link is ONE song, even with &list= (copied while a playlist or
         # a YouTube Mix was playing). To queue a playlist, paste the playlist link.
-        if parts[:1] == ["watch"] and _VIDEO_ID_RE.match(v):
+        if parts[:1] == ["watch"] and _BARE_VIDEO_ID_RE.match(v):
             return "video", v
         if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v") \
-                and _VIDEO_ID_RE.match(parts[1]):
+                and _BARE_VIDEO_ID_RE.match(parts[1]):
             return "video", parts[1]
         if lst:
             if lst.startswith("RD"):
@@ -1452,7 +1469,7 @@ def _expand_youtube_playlist(url):
     ids = []
     for entry in info.get("entries") or [info]:
         vid = (entry or {}).get("id")
-        if vid and _VIDEO_ID_RE.match(vid) and vid not in ids:
+        if vid and _BARE_VIDEO_ID_RE.match(vid) and vid not in ids:
             ids.append(vid)
     return ids[:_LINK_MAX_TRACKS]
 
@@ -1476,13 +1493,9 @@ class PlaylistHandler(tornado.web.RequestHandler):
     def _add_one(self, uri):
         """Queue one URI after the last requested song. Returns the TlTrack,
         None if the source couldn't resolve it, or False if the queue is full."""
-        pos = 0
-        if self.data["last"]:
-            queue = self.core.tracklist.index(self.data["last"]).get() or 0
-            current = self.core.tracklist.index().get() or 0
-            pos = max(queue, current)
-            if self.maxQueueLength > 0 and pos >= self.maxQueueLength - 1:
-                return False
+        pos = _insert_after(self.core, self.data)
+        if self.maxQueueLength > 0 and pos >= self.maxQueueLength - 1:
+            return False
         added = self.core.tracklist.add(uris=[uri], at_position=pos + 1).get()
         if not added:
             return None
@@ -1981,6 +1994,24 @@ class RadioFeedbackHandler(tornado.web.RequestHandler):
         self.write(json.dumps({"ok": True, "vote": vote, "artist": artist, "removed": removed}))
 
 
+class QueuePosHandler(tornado.web.RequestHandler):
+    """GET /queue_pos: the tracklist index "Up next" starts after (the current
+    song, or the song the queue ran out on); -1 if none."""
+
+    def initialize(self, core):
+        self.core = core
+
+    def get(self):
+        try:
+            idx = _effective_index(self.core)
+        except Exception as e:
+            logger.warning("queue_pos failed: %r", e)
+            idx = None
+        self.set_header("Content-Type", "application/json")
+        self.set_header("Cache-Control", "no-store")
+        self.write(json.dumps({"index": -1 if idx is None else idx}))
+
+
 class RadioStateHandler(tornado.web.RequestHandler):
     """One shared-state snapshot for the frontend to poll/refresh: radio on/off,
     whether radio is available, the blocklist URIs, the URIs radio added itself
@@ -2203,6 +2234,7 @@ def party_factory(config, core):
         ("/history", HistoryHandler, {}),
         ("/previous", PreviousHandler, {"core": core}),
         ("/radio", RadioHandler, {"core": core, "config": config}),
+        ("/queue_pos", QueuePosHandler, {"core": core}),
         ("/radio_state", RadioStateHandler, {"core": core, "config": config}),
         ("/radio_block", RadioBlockHandler, {"core": core}),
         ("/radio_seed", RadioSeedHandler, {"core": core, "config": config}),

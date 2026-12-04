@@ -666,8 +666,7 @@ angular.module('partyApp', [])
       // rule refreshQueue uses, instead of plain tracklist membership (which kept
       // played songs disabled forever).
       mopidy.tracklist.getTlTracks().then(function (tlTracks) {
-        mopidy.tracklist.index().then(function (currentIndex) {
-          var idx = (currentIndex === null || currentIndex === undefined) ? -1 : currentIndex;
+        upNextIndex().then(function (idx) {
           var upcoming = (tlTracks || []).some(function (tl, i) {
             return tl.track && tl.track.uri === track.uri && i > idx;
           });
@@ -677,7 +676,7 @@ angular.module('partyApp', [])
                 $scope.tracks[i].disabled = true;
             }
           }
-          $scope.$apply();
+          $scope.$evalAsync();
         });
       });
     };
@@ -759,18 +758,30 @@ angular.module('partyApp', [])
 
     // Fetch the current tracklist (current + upcoming songs). With consume mode
     // enabled, played tracks are removed, so the tracklist is effectively the queue.
+    // Tracklist index "Up next" starts after. Asked from the server because when
+    // the queue runs out Mopidy's own index() is null, which would make every
+    // already-played song look upcoming again.
+    function upNextIndex() {
+      return $http.get('/netjammer/queue_pos', { cache: false }).then(
+        function (r) { return (r.data && typeof r.data.index === 'number') ? r.data.index : -1; },
+        function () {
+          return mopidy.tracklist.index().then(function (i) {
+            return (i === null || i === undefined) ? -1 : i;
+          });
+        });
+    }
+
     $scope.refreshQueue = function () {
       if (!mopidy.tracklist || $scope.isSortingQueue) {
         // Don't rebuild the list from the server while the user is dragging an item.
         return;
       }
       mopidy.tracklist.getTlTracks().then(function (tlTracks) {
-        mopidy.tracklist.index().then(function (currentIndex) {
-          var idx = (currentIndex === null || currentIndex === undefined) ? -1 : currentIndex;
+        upNextIndex().then(function (idx) {
           // Only show upcoming songs. The currently-playing song (and anything the
           // consume mode has already removed) is not part of the queue. When you
           // back up, the previous song is re-inserted ahead of it, so it reappears.
-          $scope.$apply(function () {
+          $scope.$evalAsync(function () {
             $scope.queue = (tlTracks || [])
               .map(function (tl, i) {
                 return { track: tl.track, tlid: tl.tlid, position: i };
@@ -1207,7 +1218,14 @@ angular.module('partyApp', [])
       } else if ($scope.currentState.state === 'paused') {
         mopidy.playback.resume().done();
       } else {
-        mopidy.playback.play().done();
+        // Stopped: start the first song in Up next. A bare play() would restart
+        // the tracklist from its head, i.e. replay songs that already played.
+        var next = $scope.queue && $scope.queue[0];
+        if (next) {
+          mopidy.playback.play({ tlid: next.tlid }).done();
+        } else {
+          $scope.message = ['error', 'The queue is empty. Add a song first'];
+        }
       }
     };
 
