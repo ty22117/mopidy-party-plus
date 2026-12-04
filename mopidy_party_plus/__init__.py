@@ -1373,8 +1373,92 @@ class AddRequestHandler(tornado.web.RequestHandler):
                 self.core.playback.play(tlid=new_tl.tlid)
 
 
+# --- Link import ("paste a link") ---
+#
+# Accepts any YouTube / YouTube Music link: a single song (watch, youtu.be,
+# shorts, music.youtube.com) or a playlist/album. Single songs never touch
+# yt-dlp; playlists are expanded off the IOLoop with a timeout and a size cap,
+# and the songs after the first are queued by a background thread, so a big or
+# slow link can no longer freeze every client.
+
+_LINK_MAX_TRACKS = 100           # cap per pasted playlist
+_import_lock = threading.Lock()  # one import adds to the queue at a time
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _classify_link(url):
+    """Return (kind, value) for a pasted link:
+       ("video", ID) | ("playlist", canonical_url) | ("spotify", uri) | (None, reason)."""
+    url = (url or "").strip()
+    if not url:
+        return None, "Paste a link first"
+    if "://" not in url:
+        url = "https://" + url
+    try:
+        p = urllib.parse.urlparse(url)
+    except ValueError:
+        return None, "That doesn't look like a link"
+    host = (p.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host.startswith("m."):
+        host = host[2:]
+    q = urllib.parse.parse_qs(p.query)
+    parts = [s for s in p.path.split("/") if s]
+
+    if host == "youtu.be" and parts and _VIDEO_ID_RE.match(parts[0]):
+        return "video", parts[0]
+
+    if host in ("youtube.com", "music.youtube.com", "youtube-nocookie.com"):
+        v = (q.get("v") or [""])[0]
+        lst = (q.get("list") or [""])[0]
+        # A watch link is ONE song, even with &list= (copied while a playlist or
+        # a YouTube Mix was playing). To queue a playlist, paste the playlist link.
+        if parts[:1] == ["watch"] and _VIDEO_ID_RE.match(v):
+            return "video", v
+        if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v") \
+                and _VIDEO_ID_RE.match(parts[1]):
+            return "video", parts[1]
+        if lst:
+            if lst.startswith("RD"):
+                return None, "YouTube Mixes can't be imported; paste a song or a real playlist"
+            return "playlist", "https://www.youtube.com/playlist?list=" + lst
+        if parts[:1] == ["browse"] and len(parts) >= 2:  # YouTube Music album page
+            return "playlist", "https://music.youtube.com/browse/" + parts[1]
+        return None, "Couldn't find a song or playlist in that YouTube link"
+
+    if host == "open.spotify.com":
+        m = re.search(r"/(track|playlist|album)/([A-Za-z0-9]+)", p.path)
+        if m:
+            return "spotify", "spotify:%s:%s" % m.groups()
+
+    return None, "Only YouTube and YouTube Music links are supported"
+
+
+def _expand_youtube_playlist(url):
+    """Video IDs of a YouTube playlist/album (blocking; call off the IOLoop)."""
+    import yt_dlp
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "socket_timeout": 15,
+        "playlistend": _LINK_MAX_TRACKS,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    ids = []
+    for entry in info.get("entries") or [info]:
+        vid = (entry or {}).get("id")
+        if vid and _VIDEO_ID_RE.match(vid) and vid not in ids:
+            ids.append(vid)
+    return ids[:_LINK_MAX_TRACKS]
+
+
 class PlaylistHandler(tornado.web.RequestHandler):
-    """Handle playlist and album URLs from YouTube, Spotify, etc."""
+    """POST /playlist {"url": ...}: queue a pasted song or playlist link."""
 
     def initialize(self, core, data, config):
         self.core = core
@@ -1385,185 +1469,116 @@ class PlaylistHandler(tornado.web.RequestHandler):
     def _getip(self):
         return self.request.headers.get("X-Forwarded-For", self.request.remote_ip)
 
-    def post(self):
-        """Accept a playlist/album URL and expand it to tracks"""
-        try:
-            request_data = json.loads(self.request.body.decode())
-            url = request_data.get("url", "").strip()
-            source = request_data.get("source", "auto").lower()
-        except Exception as e:
-            self.write(json.dumps({"error": "Invalid request format: " + repr(e)}))
-            self.set_status(400)
-            return
+    def _fail(self, status, msg):
+        self.set_status(status)
+        self.write(json.dumps({"error": msg}))
 
-        if not url:
-            self.write(json.dumps({"error": "URL is required"}))
-            self.set_status(400)
-            return
+    def _add_one(self, uri):
+        """Queue one URI after the last requested song. Returns the TlTrack,
+        None if the source couldn't resolve it, or False if the queue is full."""
+        pos = 0
+        if self.data["last"]:
+            queue = self.core.tracklist.index(self.data["last"]).get() or 0
+            current = self.core.tracklist.index().get() or 0
+            pos = max(queue, current)
+            if self.maxQueueLength > 0 and pos >= self.maxQueueLength - 1:
+                return False
+        added = self.core.tracklist.add(uris=[uri], at_position=pos + 1).get()
+        if not added:
+            return None
+        self.data["last"] = added[0]
+        return added[0]
 
-        try:
-            # Try to extract tracks from the URL
-            if "youtube" in url or source == "youtube":
-                tracks = self._extract_youtube_playlist(url)
-            elif "spotify" in url or source == "spotify":
-                tracks = self._extract_spotify_playlist(url)
-            else:
-                # Try to use Mopidy library search as fallback
-                tracks = self._extract_with_mopidy(url)
-
-            if not tracks:
-                self.write(json.dumps({"error": "No tracks found in playlist/album"}))
-                self.set_status(404)
-                return
-
-            # Check anti-spam condition before adding massive playlists
-            # We skip filling data["queue"] with dozens of entries to avoid locking the user out
-            if self.data["queue"] and all(
-                [e == self._getip() for e in self.data["queue"]]
-            ):
-                self.write(json.dumps({"error": "You have requested too many songs"}))
-                self.set_status(409)
-                return
-
-            added_count = 0
-            first_added = None
-            for track_uri in tracks:
+    def _add_first(self, uris):
+        """Add songs until one sticks (blocking). Returns (tl_track, rest, why)."""
+        with _import_lock:
+            for i, uri in enumerate(uris):
                 try:
-                    print(f"[NETJammer] Adding track: {track_uri}")
-
-                    pos = 0
-                    if self.data["last"]:
-                        queue = self.core.tracklist.index(self.data["last"]).get() or 0
-                        current = self.core.tracklist.index().get() or 0
-                        pos = max(queue, current)
-                        if (self.maxQueueLength > 0) and (
-                            pos >= self.maxQueueLength - 1
-                        ):
-                            print(
-                                "[NETJammer] Max queue length reached, stopping playlist import."
-                            )
-                            break
-
-                    last_track = self.core.tracklist.add(
-                        uris=[track_uri], at_position=pos + 1
-                    ).get()[0]
-
-                    self.data["last"] = last_track
-                    if first_added is None:
-                        first_added = last_track
-
-                    # Only log one entry in anti-spam queue tracking per playlist chunk
-                    if added_count == 0:
-                        self.data["queue"].append(self._getip())
-                        self.data["queue"].pop(0)
-
-                    added_count += 1
+                    tl = self._add_one(uri)
                 except Exception as e:
-                    print(f"[NETJammer] Error adding track {track_uri}: {repr(e)}")
+                    logger.warning("link: add failed for %s: %r", uri, e)
+                    continue
+                if tl is False:
+                    return None, [], "Queue is full, try again later"
+                if tl:
+                    if self.core.playback.get_state().get() == "stopped":
+                        self.core.playback.play(tlid=tl.tlid)
+                    return tl, uris[i + 1:], None
+                logger.warning("link: source couldn't load %s (unavailable/private?)", uri)
+        return None, [], "Couldn't load that song (it may be private, removed or region-locked)"
 
-            # Trigger playback ONCE after all tracks have been processed. Play the
-            # first track we just added (consume is off, so the tracklist head is a
-            # previously-played song and must not be restarted).
-            if (
-                added_count > 0
-                and first_added is not None
-                and self.core.playback.get_state().get() == "stopped"
-            ):
-                self.core.playback.play(tlid=first_added.tlid)
+    def _add_rest(self, uris, ip):
+        """Background thread: queue the remainder of a playlist one song at a
+        time, so other requests and the player keep running in between."""
+        added = 0
+        with _import_lock:
+            for uri in uris:
+                try:
+                    tl = self._add_one(uri)
+                except Exception as e:
+                    logger.warning("link: add failed for %s: %r", uri, e)
+                    continue
+                if tl is False:
+                    logger.info("link: queue full, stopping import")
+                    break
+                if tl:
+                    added += 1
+                    EventSocketHandler.broadcast({"type": "changed"})
+        logger.info("link: background import from %s queued %d/%d more", ip, added, len(uris))
 
-            self.write(
-                json.dumps(
-                    {
-                        "success": True,
-                        "added": added_count,
-                        "total": len(tracks),
-                        "message": f"Added {added_count} tracks from playlist/album",
-                    }
-                )
-            )
-
-        except Exception as e:
-            self.write(json.dumps({"error": "Failed to process playlist: " + repr(e)}))
-            self.set_status(500)
-
-    def _extract_youtube_playlist(self, url):
-        """Extract track URIs from a YouTube playlist using yt-dlp"""
+    async def post(self):
+        ip = self._getip()
         try:
-            import yt_dlp
-        except ImportError:
-            raise Exception(
-                "yt-dlp is required for YouTube playlist support. Install with: pip install yt-dlp"
-            )
+            body = json.loads(self.request.body.decode() or "{}")
+            url = str(body.get("url", "")).strip()
+        except Exception:
+            return self._fail(400, "Invalid request")
 
+        if self.data["queue"] and all(e == ip for e in self.data["queue"]):
+            return self._fail(409, "You have requested too many songs")
+
+        kind, value = _classify_link(url)
+        logger.info("link: %s pasted %r -> %s %s", ip, url, kind, value)
+        if kind is None:
+            return self._fail(400, value)
+
+        loop = tornado.ioloop.IOLoop.current()
         try:
-            print(f"[NETJammer] Extracting YouTube playlist from: {url}")
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "extract_flat": "in_playlist",
-                "skip_download": True,
-            }
-
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-
-            tracks = []
-            if "entries" in info:
-                print(f"[NETJammer] Found {len(info['entries'])} entries in playlist")
-                for entry in info["entries"]:
-                    if entry:
-                        video_id = entry.get("id")
-                        if video_id:
-                            # CRITICAL FIX: Generate Mopidy-YouTube URI schemes instead of generic web URLs
-                            # Using full "youtube:video:ID" format ensures proper colon-based parsing
-                            video_uri = f"youtube:video:{video_id}"
-                            tracks.append(video_uri)
-                            print(f"[NETJammer] Added video URI: {video_uri}")
+            if kind == "video":
+                uris = ["youtube:video:" + value]
+            elif kind == "spotify":
+                uris = [value]
             else:
-                # Single video
-                video_id = info.get("id")
-                if video_id:
-                    video_uri = f"youtube:video:{video_id}"
-                    tracks.append(video_uri)
-                    print(f"[NETJammer] Added single video URI: {video_uri}")
-
-            print(f"[NETJammer] Total tracks extracted: {len(tracks)}")
-            return tracks
+                ids = await loop.run_in_executor(None, _expand_youtube_playlist, value)
+                uris = ["youtube:video:" + v for v in ids]
+        except ImportError:
+            return self._fail(500, "yt-dlp isn't installed on the server")
         except Exception as e:
-            print(f"[NETJammer] Error extracting YouTube playlist: {repr(e)}")
-            raise Exception(f"Failed to extract YouTube playlist: {repr(e)}")
+            logger.warning("link: couldn't read %s: %r", value, e)
+            return self._fail(502, "Couldn't read that playlist (private, deleted, or YouTube is being slow)")
 
-    def _extract_spotify_playlist(self, url):
-        """Extract track URIs from a Spotify playlist"""
+        if not uris:
+            return self._fail(404, "That playlist is empty")
+
         try:
-            # Extract Spotify IDs from URLs
-            # Spotify URL formats: https://open.spotify.com/playlist/ID or https://open.spotify.com/album/ID
-            match = re.search(r"/(playlist|album)/([a-zA-Z0-9]+)", url)
-            if match:
-                playlist_type, playlist_id = match.groups()
-                # Return Spotify URIs that Mopidy can use
-                if playlist_type == "playlist":
-                    return [f"spotify:playlist:{playlist_id}"]
-                elif playlist_type == "album":
-                    return [f"spotify:album:{playlist_id}"]
+            first, rest, why = await loop.run_in_executor(None, self._add_first, uris)
         except Exception as e:
-            raise Exception(f"Failed to extract Spotify playlist: {repr(e)}")
-        return []
+            logger.error("link: import failed for %s: %r", url, e)
+            return self._fail(500, "Something went wrong adding that link")
+        if first is None:
+            return self._fail(409 if "full" in why else 502, why)
 
-    def _extract_with_mopidy(self, url_or_query):
-        """Use Mopidy library search to find tracks"""
-        try:
-            # Try searching for the query in available sources
-            search_result = self.core.library.search({"any": [url_or_query]}).get()
-            tracks = []
-            for result in search_result:
-                if result and hasattr(result, "tracks"):
-                    for track in result.tracks:
-                        if track and hasattr(track, "uri"):
-                            tracks.append(track.uri)
-            return tracks
-        except Exception as e:
-            raise Exception(f"Failed to search with Mopidy: {repr(e)}")
+        self.data["queue"].append(ip)
+        self.data["queue"].pop(0)
+        EventSocketHandler.broadcast({"type": "changed"})
+
+        title = getattr(first.track, "name", None) or "song"
+        if rest:
+            threading.Thread(target=self._add_rest, args=(rest, ip), daemon=True).start()
+            msg = "Added “%s”, queuing %d more from the playlist..." % (title, len(rest))
+        else:
+            msg = "Added “%s”" % title
+        self.write(json.dumps({"success": True, "added": 1, "total": len(uris), "message": msg}))
 
 
 class IndexHandler(tornado.web.RequestHandler):

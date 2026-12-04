@@ -602,40 +602,40 @@ angular.module('partyApp', [])
       );
     };
 
+    // Paste-a-link: any YouTube / YouTube Music song or playlist link.
+    $scope.linkBusy = false;
     $scope.addPlaylist = function () {
-      if (!$scope.playlistUrl) {
-        $scope.message = ['error', 'Please enter a playlist or album URL'];
+      if (!$scope.playlistUrl || $scope.linkBusy) {
         return;
       }
+      $scope.linkBusy = true;
+      $scope.message = ['success', 'Adding link...'];
+      njlog('INFO', 'action: add link ' + $scope.playlistUrl);
 
-      var requestData = {
-        url: $scope.playlistUrl,
-        source: 'auto'
-      };
-
-      $http.post('/netjammer/playlist', JSON.stringify(requestData), {
-        headers: {'Content-Type': 'application/json'}
+      $http.post('/netjammer/playlist', JSON.stringify({ url: $scope.playlistUrl }), {
+        headers: {'Content-Type': 'application/json'},
+        timeout: 90000
       }).then(
         function success(response) {
-          if (response.data && response.data.success) {
-            $scope.message = ['success', response.data.message];
-            $scope.playlistUrl = ''; // Clear input
-          } else if (response.data && response.data.error) {
-            $scope.message = ['error', response.data.error];
-          } else {
-            $scope.message = ['success', 'Playlist added successfully!'];
+          var d = response.data || {};
+          if (d.success) {
+            $scope.message = ['success', d.message || 'Added'];
             $scope.playlistUrl = '';
+            $scope.refreshQueue();
+          } else {
+            $scope.message = ['error', d.error || 'Could not add that link'];
           }
         },
         function error(response) {
-          try {
-            var errorMsg = response.data && response.data.error ? response.data.error : response.data;
-            $scope.message = ['error', 'Error: ' + errorMsg];
-          } catch (e) {
-            $scope.message = ['error', 'Code ' + response.status + ' - Failed to add playlist'];
-          }
+          var d = response && response.data;
+          var msg = (d && d.error) ? d.error
+                  : (response && response.status > 0) ? 'Could not add that link (error ' + response.status + ')'
+                  : 'The server took too long, try again';
+          $scope.message = ['error', msg];
         }
-      );
+      ).finally(function () {
+        $scope.linkBusy = false;
+      });
     };
 
     $scope.nextTrack = function () {

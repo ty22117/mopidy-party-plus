@@ -321,9 +321,9 @@
         <input type="text" role="search" class="form-control" placeholder="Search for songs to add..." ng-model="searchField" ng-disabled="!ready">
       </form>
       <div class="input-group" style="margin-top:10px;">
-        <input type="text" class="form-control" placeholder="Paste YouTube/Spotify playlist or album URL..." ng-model="playlistUrl" ng-disabled="!ready">
-        <button class="btn btn-primary" type="button" ng-click="addPlaylist()" ng-disabled="!ready || !playlistUrl">
-          <span class="fas fa-plus"></span> Add
+        <input type="text" class="form-control" placeholder="Paste a YouTube link (song or playlist)..." ng-model="playlistUrl" ng-disabled="!ready || linkBusy" ng-keyup="$event.keyCode === 13 && addPlaylist()">
+        <button class="btn btn-primary" type="button" ng-click="addPlaylist()" ng-disabled="!ready || !playlistUrl || linkBusy">
+          <span class="fas" ng-class="linkBusy ? 'fa-spinner fa-spin' : 'fa-plus'"></span> Add
         </button>
       </div>
 
