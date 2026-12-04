@@ -163,13 +163,13 @@
             <span class="fas fa-folder-open" aria-hidden="true"></span>Browse the library
           </button>
           <button type="button" class="link" ng-click="showPlaylist = !showPlaylist" ng-attr-aria-expanded="{{! showPlaylist }}" aria-controls="playlist-form">
-            <span class="fas fa-link" aria-hidden="true"></span>Add a playlist link
+            <span class="fas fa-link" aria-hidden="true"></span>Paste a link
           </button>
         </div>
         <form id="playlist-form" class="playlist" ng-show="showPlaylist" ng-submit="addPlaylist()">
-          <input type="url" class="field" ng-model="playlistUrl" placeholder="Paste a YouTube or Spotify playlist or album link"
-                 aria-label="Playlist or album link" ng-disabled="!ready">
-          <button type="submit" class="btn btn-quiet" ng-disabled="!ready || !playlistUrl">Add all</button>
+          <input type="text" class="field" ng-model="playlistUrl" placeholder="Paste a YouTube link (song or playlist)"
+                 aria-label="YouTube song or playlist link" ng-disabled="!ready || linkBusy">
+          <button type="submit" class="btn btn-quiet" ng-disabled="!ready || !playlistUrl || linkBusy">{{ linkBusy ? 'Adding...' : 'Add' }}</button>
         </form>
       </section>
 
